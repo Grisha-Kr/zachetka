@@ -29,9 +29,9 @@ function hexToB64url(hex) {
   return out;
 }
 const pkceOk = (verifier, challenge) => !!verifier && !!challenge && hexToB64url(hash(verifier)) === challenge;
-function find(coll, field, value) {
+function find(coll, field, value, app = $app) {
   if (!value) return null;
-  try { return $app.findFirstRecordByData(coll, field, value); } catch (_) { return null; }
+  return app.findRecordsByFilter(coll, field + " = {:value}", "", 1, 0, { value })[0] || null;
 }
 const jsonField = (r, f) => { try { return JSON.parse(r.getString(f) || "null"); } catch (_) { return null; } };
 function hostOf(url) { const m = /^[a-z][a-z0-9+.-]*:\/\/([^/?#]+)/i.exec(String(url || "")); return m ? m[1].replace(/^.*@/, "") : ""; }
@@ -123,8 +123,8 @@ function register(e) {
   e.response.header().set("Cache-Control", "no-store");
   return e.json(201, out);
 }
-function getClient(clientId) {
-  const r = find("ai_clients", "client_id", String(clientId || ""));
+function getClient(clientId, app = $app) {
+  const r = find("ai_clients", "client_id", String(clientId || ""), app);
   if (!r) return null;
   return { rec: r, id: r.getString("client_id"), name: r.getString("name"), uris: jsonField(r, "redirect_uris") || [], secretHash: r.getString("secret_hash") };
 }
@@ -220,61 +220,82 @@ function b64decode(s) {
   }
   return out;
 }
-function issue(e, grant) {
+function issue(app, grant) {
   const access = newToken("zat_"), refresh = newToken("zrt_");
   grant.set("access_hash", hash(access));
   grant.set("access_exp", Date.now() + ACCESS_TTL);
   grant.set("refresh_hash", hash(refresh));
   grant.set("refresh_exp", Date.now() + REFRESH_TTL);
-  $app.save(grant);
-  e.response.header().set("Cache-Control", "no-store");
-  e.response.header().set("Pragma", "no-cache");
-  return e.json(200, { access_token: access, token_type: "Bearer", expires_in: Math.floor(ACCESS_TTL / 1000), refresh_token: refresh, scope: SCOPE });
+  app.save(grant);
+  return { access_token: access, token_type: "Bearer", expires_in: Math.floor(ACCESS_TTL / 1000), refresh_token: refresh, scope: SCOPE };
 }
+
+const invalidGrant = (desc) => ({ status: 400, error: "invalid_grant", desc });
+
+function exchangeCode(app, client, body) {
+  const code = find("ai_codes", "code_hash", hash(body.code || ""), app);
+  if (!code) return invalidGrant("Unknown or used code");
+  if (code.getInt("expires") < Date.now()) return invalidGrant("Code expired");
+  if (code.getString("client_id") !== client.id) return invalidGrant("Code was issued to another client");
+  if (body.redirect_uri && body.redirect_uri !== code.getString("redirect_uri")) return invalidGrant("redirect_uri mismatch");
+  if (!pkceOk(String(body.code_verifier || ""), code.getString("challenge"))) return invalidGrant("PKCE verification failed");
+  const user = code.getString("user");
+  if (!find("users", "id", user, app)) return invalidGrant("User not found");
+
+  const name = code.getString("client_name");
+  const host = hostOf(code.getString("redirect_uri"));
+  const old = app.findRecordsByFilter("ai_grants", "user = {:user} && client_name = {:name} && redirect_host = {:host}",
+    "", 0, 0, { user, name, host });
+  for (const grant of old) app.delete(grant);
+  const grant = new Record(app.findCollectionByNameOrId("ai_grants"));
+  grant.set("user", user);
+  grant.set("client_id", client.id);
+  grant.set("client_name", name);
+  grant.set("redirect_host", host);
+  grant.set("last_used", Date.now());
+  app.delete(code);
+  return issue(app, grant);
+}
+
+function rotateToken(app, client, body) {
+  const grant = find("ai_grants", "refresh_hash", hash(body.refresh_token || ""), app);
+  if (!grant || grant.getString("client_id") !== client.id) return invalidGrant("Unknown refresh token");
+  if (grant.getInt("refresh_exp") < Date.now()) return invalidGrant("Refresh token expired");
+  return issue(app, grant);
+}
+
 function token(e) {
   const body = e.requestInfo().body || {};
   const cred = clientCreds(e, body);
-  const client = getClient(cred.id);
-  if (!client) return tokenError(e, 401, "invalid_client", "Unknown client");
-  if (client.secretHash && !$security.equal(hash(cred.secret), client.secretHash)) return tokenError(e, 401, "invalid_client", "Bad client secret");
-  client.rec.set("last_used", Date.now());
-  $app.save(client.rec);
+  let result;
+  e.app.runInTransaction((app) => {
+    const client = getClient(cred.id, app);
+    if (!client || (client.secretHash && !$security.equal(hash(cred.secret), client.secretHash))) {
+      result = { status: 401, error: "invalid_client", desc: "Invalid client credentials" };
+      return;
+    }
+    if (body.grant_type === "authorization_code") result = exchangeCode(app, client, body);
+    else if (body.grant_type === "refresh_token") result = rotateToken(app, client, body);
+    else result = { status: 400, error: "unsupported_grant_type", desc: "Use authorization_code or refresh_token" };
 
-  if (body.grant_type === "authorization_code") {
-    const code = find("ai_codes", "code_hash", hash(body.code || ""));
-    if (!code) return tokenError(e, 400, "invalid_grant", "Unknown or used code");
-    $app.delete(code); // код одноразовый
-    if (code.getInt("expires") < Date.now()) return tokenError(e, 400, "invalid_grant", "Code expired");
-    if (code.getString("client_id") !== client.id) return tokenError(e, 400, "invalid_grant", "Code was issued to another client");
-    if (body.redirect_uri && body.redirect_uri !== code.getString("redirect_uri")) return tokenError(e, 400, "invalid_grant", "redirect_uri mismatch");
-    if (!pkceOk(String(body.code_verifier || ""), code.getString("challenge"))) return tokenError(e, 400, "invalid_grant", "PKCE verification failed");
-    const userId = code.getString("user");
-    if (!find("users", "id", userId)) return tokenError(e, 400, "invalid_grant", "User not found");
-    const host = hostOf(code.getString("redirect_uri"));
-    // Повторное подключение той же нейросети заменяет старый доступ
-    const old = $app.findRecordsByFilter("ai_grants", "user = {:u} && client_name = {:n} && redirect_host = {:h}", "", 0, 0, { u: userId, n: code.getString("client_name"), h: host });
-    for (const g of old) $app.delete(g);
-    const grant = new Record($app.findCollectionByNameOrId("ai_grants"));
-    grant.set("user", userId);
-    grant.set("client_id", client.id);
-    grant.set("client_name", code.getString("client_name"));
-    grant.set("redirect_host", host);
-    grant.set("last_used", Date.now());
-    return issue(e, grant);
-  }
-  if (body.grant_type === "refresh_token") {
-    const grant = find("ai_grants", "refresh_hash", hash(body.refresh_token || ""));
-    if (!grant || grant.getString("client_id") !== client.id) return tokenError(e, 400, "invalid_grant", "Unknown refresh token");
-    if (grant.getInt("refresh_exp") < Date.now()) { $app.delete(grant); return tokenError(e, 400, "invalid_grant", "Refresh token expired"); }
-    return issue(e, grant);
-  }
-  return tokenError(e, 400, "unsupported_grant_type", "Use authorization_code or refresh_token");
+    if (!result.error) {
+      client.rec.set("last_used", Date.now());
+      app.save(client.rec);
+    }
+  });
+  if (result.error) return tokenError(e, result.status, result.error, result.desc);
+  e.response.header().set("Cache-Control", "no-store");
+  e.response.header().set("Pragma", "no-cache");
+  return e.json(200, result);
 }
+
 function revoke(e) {
   const body = e.requestInfo().body || {};
-  const t = String(body.token || "");
-  const g = find("ai_grants", "access_hash", hash(t)) || find("ai_grants", "refresh_hash", hash(t));
-  if (g) $app.delete(g);
+  const tokenHash = hash(body.token || "");
+  e.app.runInTransaction((app) => {
+    const grant = find("ai_grants", "access_hash", tokenHash, app) || find("ai_grants", "refresh_hash", tokenHash, app);
+    if (grant) app.delete(grant);
+  });
   return e.json(200, {});
 }
 
@@ -303,8 +324,8 @@ function mcp(e) {
   const user = find("users", "id", grant.getString("user"));
   if (!user) return unauthorized(e, "User not found");
   if (Date.now() - grant.getInt("last_used") > 10 * 60 * 1000) {
-    grant.set("last_used", Date.now());
-    $app.save(grant);
+    $app.db().newQuery("UPDATE ai_grants SET last_used = {:now} WHERE id = {:id} AND access_hash = {:hash}")
+      .bind({ now: Date.now(), id: grant.id, hash: grant.getString("access_hash") }).execute();
   }
 
   let msg;

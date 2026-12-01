@@ -168,11 +168,39 @@ document.addEventListener('visibilitychange', () => {
 /* ---------- Пользователь в шапке и доступ ---------- */
 const initial = u => (String(u.name || u.email || '?').trim()[0] || '?').toUpperCase();
 function avatarHTML(u){
-  return u.avatar ? `<img src="${esc(pb.files.getURL(u, u.avatar, {thumb: '96x96'}))}" alt="">` : `<span>${esc(initial(u))}</span>`;
+  const photo = u.avatar ? pb.files.getURL(u, u.avatar, {thumb: '96x96'}) : '';
+  return `<span${photo ? ` data-avatar="${esc(photo)}"` : ''}>${esc(initial(u))}</span>`;
+}
+let avatarToken;
+async function loadAvatars(root){
+  const slots = [...root.querySelectorAll('[data-avatar]')];
+  if(!slots.length) return;
+  const userId = me().id;
+  if(!avatarToken || avatarToken.userId !== userId || Date.now() >= avatarToken.until){
+    const pending = {userId, until: Date.now() + 60_000, request: pb.files.getToken({requestKey: null})};
+    avatarToken = pending;
+    pending.request.catch(() => { if(avatarToken === pending) avatarToken = null; });
+  }
+  try {
+    const token = await avatarToken.request;
+    if(me().id !== userId) return;
+    for(const slot of slots){
+      if(!slot.isConnected || slot.querySelector('img')) continue;
+      const url = new URL(slot.dataset.avatar, location.href);
+      url.searchParams.set('token', token);
+      const img = new Image();
+      img.alt = '';
+      img.referrerPolicy = 'no-referrer';
+      img.onload = () => { if(slot.isConnected && me().id === userId) slot.replaceWith(img); };
+      img.src = url.href;
+    }
+  } catch(e){}
 }
 function renderMe(){
   const u = me();
-  $('#me-ava').innerHTML = avatarHTML(u);
+  const avatar = $('#me-ava');
+  avatar.innerHTML = avatarHTML(u);
+  loadAvatars(avatar);
   $('#me-name').textContent = String(u.name || '').trim().split(/\s+/)[0] || String(u.email || '').split('@')[0];
 }
 const fmtFull = iso => iso ? iso.split('-').reverse().join('.') : '';
@@ -257,6 +285,7 @@ function render(){
   const views = {home:vHome, subjects:vSubjects, tasks:vTasks, sessions:vSessions, thesis:vThesis, account:vAccount};
   closeStatusMenu();
   m.innerHTML = (views[UI.tab] || vHome)();
+  if(UI.tab === 'account') loadAvatars(m);
   if(cur && cur.refresh) cur.refresh();
 }
 
@@ -654,6 +683,47 @@ async function showPdf(f, body){
   pdfView = {doc, obs};
   body.querySelectorAll('.pdf-page').forEach(el => obs.observe(el));
 }
+// Разбираем HTML в инертном шаблоне и создаём только разрешённые элементы.
+function docxPreview(html){
+  const source = document.createElement('template');
+  source.innerHTML = html;
+  const article = document.createElement('article');
+  article.className = 'doc-view';
+  const tags = new Set('p h1 h2 h3 h4 h5 h6 ul ol li table caption thead tbody tfoot tr td th strong b em i u s del strike sup sub blockquote pre code br hr span div a img'.split(' '));
+  const htmlNamespace = 'http://www.w3.org/1999/xhtml';
+  const pending = [[source.content, article]];
+  while(pending.length){
+    const [from, to] = pending.pop();
+    for(const child of from.childNodes){
+      if(child.nodeType === Node.TEXT_NODE){ to.append(document.createTextNode(child.data)); continue; }
+      if(child.namespaceURI !== htmlNamespace || !tags.has(child.localName)) continue;
+      const tag = child.localName;
+      const el = document.createElement(tag);
+      if(tag === 'a'){
+        // Внешний адрес открывается только по нажатию пользователя.
+        const href = (child.getAttribute('href') || '').trim();
+        if(/^(https?:\/\/|mailto:)/i.test(href)){
+          el.href = href;
+          el.target = '_blank';
+          el.rel = 'noopener noreferrer';
+        }
+      } else if(tag === 'img'){
+        const src = child.getAttribute('src') || '';
+        if(!/^data:image\/(png|jpeg|gif|webp);base64,[a-z0-9+/]+={0,2}$/i.test(src)) continue;
+        el.alt = child.getAttribute('alt') || '';
+        el.src = src;
+      } else if(tag === 'td' || tag === 'th'){
+        for(const attr of ['colspan', 'rowspan']){
+          const value = child.getAttribute(attr) || '';
+          if(/^[1-9]\d{0,2}$/.test(value)) el.setAttribute(attr, value);
+        }
+      }
+      to.append(el);
+      pending.push([child, el]);
+    }
+  }
+  return article;
+}
 async function openViewer(f){
   const kind = viewKind(f);
   closePdf();
@@ -668,10 +738,11 @@ async function openViewer(f){
     if(kind === 'text'){ const t = await (await getBlob(f)).text(); if(viewing === f) body.innerHTML = `<pre class="v-text">${esc(t)}</pre>`; return; }
     if(kind === 'docx'){
       const [m, blob] = await Promise.all([loadLib('/vendor/mammoth.browser.min.js', 'mammoth'), getBlob(f)]);
-      const r = await m.convertToHtml({arrayBuffer: await blob.arrayBuffer()});
+      const r = await m.convertToHtml({arrayBuffer: await blob.arrayBuffer()}, {externalFileAccess: false});
       if(viewing !== f) return;
-      const html = (r.value || '').replace(/<script[\s\S]*?<\/script>/gi, '').replace(/\son\w+\s*=/gi, ' data-x=');
-      body.innerHTML = html.trim() ? `<article class="doc-view">${html}</article>` : '<div class="v-msg">Документ пустой.</div>';
+      const article = docxPreview(r.value || '');
+      if(article.hasChildNodes()) body.replaceChildren(article);
+      else body.innerHTML = '<div class="v-msg">Документ пустой.</div>';
       return;
     }
     body.innerHTML = '<div class="v-msg">Этот формат здесь не просматривается. Скачайте файл и откройте его на устройстве.</div>';
@@ -1118,7 +1189,7 @@ function renderAuth(msg, ok){
   if(authMode === 'register'){
     $('#auth-sub').textContent = isFirstRun ? 'Создайте аккаунт владельца. Вы станете администратором и сможете приглашать других.' : 'Регистрация по приглашению.';
     b.innerHTML = `<form class="stack" id="auth-form" data-mode="register" novalidate>
-      ${isFirstRun ? '' : `<label>Код приглашения<input type="text" id="a-invite" autocomplete="off" autocapitalize="characters" value="${esc(authInvite)}" required></label>`}
+      ${isFirstRun ? '<label>Одноразовый код установки<input type="password" id="a-setup" autocomplete="off" required></label>' : `<label>Код приглашения<input type="text" id="a-invite" autocomplete="off" autocapitalize="characters" value="${esc(authInvite)}" required></label>`}
       <label>Имя<input type="text" id="a-name" autocomplete="name"></label>
       <label>Почта<input type="email" id="a-email" autocomplete="email" required></label>
       <label>Пароль (не короче 8 символов)<input type="password" id="a-pass" autocomplete="new-password" minlength="8" required></label>
@@ -1158,13 +1229,15 @@ $('#auth').addEventListener('submit', async e => {
       startApp();
     } else if(f.dataset.mode === 'register'){
       const pass = f.querySelector('#a-pass').value, pass2 = f.querySelector('#a-pass2').value;
+      if(isFirstRun && !v('a-setup')) throw {msg:'Введите одноразовый код установки с сервера.'};
       if(!isFirstRun && !v('a-invite')) throw {msg:'Введите код приглашения.'};
       if(!v('a-email')) throw {msg:'Введите почту.'};
       if(pass.length < 8) throw {msg:'Пароль должен быть не короче 8 символов.'};
       if(pass !== pass2) throw {msg:'Пароли не совпадают.'};
       if(!f.querySelector('#a-consent').checked) throw {msg:'Нужно согласие на обработку персональных данных.'};
       const body = {email: v('a-email'), password: pass, passwordConfirm: pass2, name: v('a-name')};
-      if(!isFirstRun) body.invite = v('a-invite');
+      if(isFirstRun) body.setup_code = v('a-setup');
+      else body.invite = v('a-invite');
       await pb.collection('users').create(body);
       await pb.collection('users').authWithPassword(body.email, pass);
       isFirstRun = false;
