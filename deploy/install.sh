@@ -39,7 +39,7 @@ DOMAIN="${DOMAIN#https://}"; DOMAIN="${DOMAIN#http://}"; DOMAIN="${DOMAIN%/}"
 say "1/7. Устанавливаю нужные программы"
 export DEBIAN_FRONTEND=noninteractive
 apt-get update -qq
-apt-get install -y -qq git unzip curl ufw openssl ca-certificates caddy >/dev/null
+apt-get install -y -qq git unzip curl ufw openssl ca-certificates caddy util-linux >/dev/null
 
 say "2/7. Проверяю, что адрес $DOMAIN указывает на этот сервер"
 MY_IP="$(curl -fsS4 --max-time 10 https://ifconfig.me 2>/dev/null || curl -fsS4 --max-time 10 https://api.ipify.org 2>/dev/null || true)"
@@ -73,19 +73,32 @@ if ! "$APP_DIR/pocketbase" --version 2>/dev/null | grep -q "$PB_VERSION"; then
   chmod +x "$APP_DIR/pocketbase"
 fi
 
+NEW_SETUP_CODE=""
 if [ ! -f "$APP_DIR/$APP.env" ]; then
+  NEW_SETUP_CODE="$(openssl rand -hex 32)"
+  (umask 077
   cat > "$APP_DIR/$APP.env" <<EOF
 APP_URL=https://$DOMAIN
 OWNER_NAME=$OWNER
 CONTACT_EMAIL=$CONTACT
 USER_QUOTA_MB=500
 BEHIND_PROXY=1
+SETUP_CODE=$NEW_SETUP_CODE
 EOF
+  )
 fi
 chmod 600 "$APP_DIR/$APP.env"
 chown -R "$APP:$APP" "$APP_DIR"
 
-say "5/7. Настраиваю автозапуск приложения"
+say "5/7. Создаю вход в панель администратора"
+SU_FILE="$APP_DIR/superuser.txt"
+if [ ! -f "$SU_FILE" ]; then
+  SU_PASS="$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-16)"
+  runuser -u "$APP" -- "$APP_DIR/pocketbase" superuser upsert "$CONTACT" "$SU_PASS" --dir "$APP_DIR/pb_data" >/dev/null
+  (umask 077; printf 'Панель: https://%s/_/\nПочта: %s\nПароль: %s\n' "$DOMAIN" "$CONTACT" "$SU_PASS" > "$SU_FILE")
+fi
+
+say "6/7. Настраиваю автозапуск приложения"
 cat > "/etc/systemd/system/$APP.service" <<EOF
 [Unit]
 Description=$APP (PocketBase)
@@ -111,7 +124,7 @@ systemctl restart "$APP"
 sleep 4
 systemctl is-active --quiet "$APP" || { journalctl -u "$APP" -n 30 --no-pager; fail "приложение не запустилось, текст ошибки выше."; }
 
-say "6/7. Настраиваю адрес https://$DOMAIN"
+say "7/7. Настраиваю адрес https://$DOMAIN"
 mkdir -p /etc/caddy/sites
 # HTTP/3 выключен, TLS только 1.2: в части российских сетей соединения с TLS 1.3
 # обрываются по дороге (рекомендация хостинга AdminVPS). Включить TLS 1.3 обратно:
@@ -144,19 +157,13 @@ ufw --force enable >/dev/null
 systemctl enable caddy >/dev/null 2>&1
 systemctl reload caddy 2>/dev/null || systemctl restart caddy
 
-say "7/7. Создаю вход в панель администратора"
-SU_FILE="$APP_DIR/superuser.txt"
-if [ ! -f "$SU_FILE" ]; then
-  SU_PASS="$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-16)"
-  sudo -u "$APP" "$APP_DIR/pocketbase" superuser upsert "$CONTACT" "$SU_PASS" --dir "$APP_DIR/pb_data" >/dev/null
-  printf 'Панель: https://%s/_/\nПочта: %s\nПароль: %s\n' "$DOMAIN" "$CONTACT" "$SU_PASS" > "$SU_FILE"
-  chmod 600 "$SU_FILE"
-fi
-
 say "Готово!"
 echo "  Приложение:   https://$DOMAIN"
 echo "  Первое открытие может занять до минуты: сервер получает сертификат https."
-echo "  Сразу создайте аккаунт владельца: первый зарегистрированный становится администратором."
+if [ -n "$NEW_SETUP_CODE" ]; then
+  echo "  Создайте аккаунт владельца на сайте. Введите этот одноразовый код установки:"
+  echo "    $NEW_SETUP_CODE"
+fi
 echo
 echo "  Вход в панель администратора (сохраните себе):"
 sed 's/^/    /' "$SU_FILE"

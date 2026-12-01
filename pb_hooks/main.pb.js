@@ -1,87 +1,21 @@
 /// <reference path="../pb_data/types.d.ts" />
 
-// Регистрация: первый пользователь становится администратором,
-// все следующие регистрируются только по коду приглашения.
 onRecordCreateRequest((e) => {
-  if (e.hasSuperuserAuth()) {
-    e.next();
-    return;
-  }
-
-  const total = $app.countRecords("users");
-  let invite = null;
-
-  if (total > 0) {
-    const body = e.requestInfo().body || {};
-    const code = String(body["invite"] || "").trim().toUpperCase();
-    if (!code) {
-      throw new BadRequestError("Для регистрации нужен код приглашения.");
-    }
-    try {
-      invite = $app.findFirstRecordByData("invites", "code", code);
-    } catch (_) {
-      invite = null;
-    }
-    if (!invite) {
-      throw new BadRequestError("Такого кода приглашения нет. Проверьте, что он введён без ошибок.");
-    }
-    const max = invite.getInt("max_uses");
-    if (max > 0 && invite.getInt("uses") >= max) {
-      throw new BadRequestError("Это приглашение уже использовано.");
-    }
-    const expires = invite.getString("expires");
-    if (expires && expires < new Date().toISOString().slice(0, 10)) {
-      throw new BadRequestError("Срок действия приглашения истёк.");
-    }
-    e.record.set("role", "user");
-    // срок доступа задаёт приглашение, а не сам пользователь
-    e.record.set("access_until", require(`${__hooks}/access_lib.js`).untilFor(invite.getString("access_period")));
-  } else {
-    e.record.set("role", "admin");
-    e.record.set("access_until", "");
-  }
-  e.record.set("suspended", false);
-
-  e.next();
-
-  if (invite) {
-    invite.set("uses", invite.getInt("uses") + 1);
-    $app.save(invite);
-  }
+  require(`${__hooks}/records_lib.js`).register(e);
 }, "users");
 
-// Файлы: размер считает сервер, общий объём на одного пользователя ограничен.
 onRecordCreateRequest((e) => {
-  if (e.hasSuperuserAuth()) {
-    e.next();
-    return;
-  }
-  const files = e.record.getUnsavedFiles("file");
-  let add = 0;
-  for (const f of files) add += f.size;
-  e.record.set("size", add);
-
-  const quotaMb = parseInt($os.getenv("USER_QUOTA_MB"), 10) || 500;
-  const row = new DynamicModel({ total: 0 });
-  $app.db()
-    .select("COALESCE(SUM(size), 0) as total")
-    .from("attachments")
-    .where($dbx.hashExp({ owner: e.auth.id }))
-    .one(row);
-
-  if (row.total + add > quotaMb * 1024 * 1024) {
-    throw new BadRequestError(`Место для файлов закончилось: на одного пользователя ${quotaMb} МБ. Удалите ненужные файлы.`);
-  }
-  e.next();
+  require(`${__hooks}/records_lib.js`).saveAttachment(e);
 }, "attachments");
 
-// Размер файла после создания менять нельзя.
 onRecordUpdateRequest((e) => {
-  if (!e.hasSuperuserAuth()) {
-    e.record.set("size", e.record.original().getInt("size"));
-  }
-  e.next();
+  require(`${__hooks}/records_lib.js`).saveAttachment(e);
 }, "attachments");
+
+onFileDownloadRequest((e) => {
+  e.requestEvent.response.header().set("Cache-Control", "private, no-store");
+  e.next();
+}, "users");
 
 // Настройки из окружения:
 // APP_URL — адрес приложения для писем (сброс пароля);
@@ -108,7 +42,7 @@ onBootstrap((e) => {
 // Сведения для экрана входа и политики конфиденциальности.
 routerAdd("GET", "/api/zachetka/setup", (e) => {
   return e.json(200, {
-    firstRun: $app.countRecords("users") === 0,
+    firstRun: require(`${__hooks}/records_lib.js`).firstRun(e.app),
     owner: $os.getenv("OWNER_NAME") || "",
     contact: $os.getenv("CONTACT_EMAIL") || "",
   });
